@@ -50,3 +50,4 @@ all-features = true
 
 [dev-dependencies]
 rstest = "0.28"
+itertools = "0.16"
