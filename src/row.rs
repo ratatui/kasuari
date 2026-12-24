@@ -1,5 +1,6 @@
 use hashbrown::hash_map::Entry;
-use hashbrown::HashMap;
+
+use crate::hash::HashMap;
 
 #[derive(Debug, Clone)]
 pub struct Row {
@@ -44,7 +45,7 @@ pub fn near_zero(value: f64) -> bool {
 impl Row {
     pub fn new(constant: f64) -> Row {
         Row {
-            cells: HashMap::new(),
+            cells: HashMap::default(),
             constant,
         }
     }

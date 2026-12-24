@@ -106,6 +106,7 @@ name = "kasuari"
 version = "0.4.13"
 dependencies = [
  "document-features",
+ "foldhash",
  "hashbrown",
  "portable-atomic",
  "portable-atomic-util",

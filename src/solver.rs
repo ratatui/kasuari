@@ -17,11 +17,12 @@
 //! unchanged. A series of those can lead back to an earlier state and repeat forever, which is
 //! called [cycling].
 //!
-//! Taking the first candidate found would leave the choice to the order of a `HashMap`, which
-//! changes from run to run. The same constraints could then solve on one run and hang on the next,
-//! or give different values when several solutions are equally good. Every choice made while adding
-//! a constraint therefore has a fixed order, with the symbol id as the last resort. Removing a
-//! constraint and suggesting a value still have ties that depend on the order of a `HashMap`.
+//! Taking the first candidate found would leave the choice to the order of a `HashMap`. The same
+//! constraints could then solve in one order and hang in another, or give different values when
+//! several solutions are equally good. Every choice made while adding a constraint therefore has a
+//! fixed order, with the symbol id as the last resort. Removing a constraint and suggesting a value
+//! still have ties that depend on the order of a `HashMap`. [`crate::hash`] keeps that order the
+//! same on every run, but it can differ between platforms.
 //!
 //! # Two rules
 //!
@@ -86,9 +87,9 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use hashbrown::hash_map::Entry;
-use hashbrown::{HashMap, HashSet};
 
 use crate::constraint::Constraint;
+use crate::hash::{HashMap, HashSet};
 use crate::row::{near_zero, Row, Symbol, SymbolKind};
 use crate::strength::Strength;
 use crate::{
@@ -197,14 +198,14 @@ impl Solver {
     /// Construct a new solver.
     pub fn new() -> Solver {
         Solver {
-            constraints: HashMap::new(),
-            var_data: HashMap::new(),
-            var_for_symbol: HashMap::new(),
+            constraints: HashMap::default(),
+            var_data: HashMap::default(),
+            var_for_symbol: HashMap::default(),
             public_changes: Vec::new(),
-            changed: HashSet::new(),
+            changed: HashSet::default(),
             should_clear_changes: false,
-            rows: HashMap::new(),
-            edits: HashMap::new(),
+            rows: HashMap::default(),
+            edits: HashMap::default(),
             infeasible_rows: Vec::new(),
             objective: Row::new(0.0),
             artificial: None,
@@ -830,7 +831,7 @@ impl Solver {
     /// is returned.
     /// Could return an External symbol
     ///
-    /// Ties go to the first symbol found, so the choice can change from run to run.
+    /// Ties go to the first symbol found, so the choice can differ between platforms.
     fn get_dual_entering_symbol(&self, row: &Row) -> Symbol {
         let mut entering = Symbol::invalid();
         let mut ratio = f64::INFINITY;
@@ -853,7 +854,7 @@ impl Solver {
     /// Never returns an External symbol
     ///
     /// Any of them would do. As in [`Solver::choose_subject`], choosing by id gives the same values
-    /// on every run.
+    /// on every platform.
     fn any_pivotable_symbol(row: &Row) -> Symbol {
         row.cells
             .keys()
@@ -1121,7 +1122,7 @@ mod tests {
         b.cells.insert(A, b_coefficient);
         let mut c = Row::new(c_constant);
         c.cells.insert(A, c_coefficient);
-        let rows = HashMap::from([(B, Box::new(b)), (C, Box::new(c))]);
+        let rows = HashMap::from_iter([(B, Box::new(b)), (C, Box::new(c))]);
 
         assert_eq!(Solver::get_leaving_symbol(&rows, A, rule), Some(expected));
     }
@@ -1140,5 +1141,38 @@ mod tests {
         ]);
 
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// `dual_optimize` can cycle, depending on which of several equal pivots it finds first.
+    ///
+    /// Symbol ids decide the order of the maps, so starting from a different id tries a different
+    /// order. Fewer than 1 in 100 orders cycle, so this tries enough of them to meet several.
+    #[rstest]
+    #[timeout(Duration::from_secs(60))]
+    fn suggest_value_gives_up_on_a_cycle() {
+        let cycles = (1..=2_000)
+            .filter(|first_id| suggest_value_from(*first_id).is_err())
+            .count();
+
+        assert_ne!(cycles, 0, "no order cycled, so this didn't test the limit");
+    }
+
+    fn suggest_value_from(first_id: usize) -> Result<(), SuggestValueError> {
+        let [a, b, c, d] = [(); 4].map(|()| Variable::new());
+        let mut solver = Solver::new();
+        solver.id_tick = first_id;
+        solver
+            .add_constraints([
+                (a - c + d) | LE(Strength::REQUIRED) | -5.0,
+                d | LE(Strength::REQUIRED) | 0.0,
+                (d - a - b) | GE(Strength::MEDIUM) | 0.0,
+                b | LE(Strength::MEDIUM) | 0.0,
+                (2.0 * b - d) | LE(Strength::MEDIUM) | 1.0,
+                (2.0 * c + 2.0 * d - 2.0 * b) | LE(Strength::MEDIUM) | 19.0,
+                (a + b - 2.0 * c) | EQ(Strength::MEDIUM) | -12.0,
+            ])
+            .unwrap();
+        solver.add_edit_variable(a, Strength::STRONG).unwrap();
+        solver.suggest_value(a, 3.0)
     }
 }
