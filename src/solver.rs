@@ -45,7 +45,8 @@ enum OptimizeTarget {
 /// so the pivot leaves the objective unchanged. A series of those can lead back to where it started
 /// and repeat forever, which is called [cycling].
 ///
-/// Ties go to the symbol with the lowest id.
+/// Ties for the entering symbol go to the lowest id. The rule also decides ties for the leaving
+/// symbol, which is the one that reaches zero first and so limits the increase.
 ///
 /// [cycling]: https://en.wikipedia.org/wiki/Simplex_algorithm#Degeneracy:_stalling_and_cycling
 #[derive(Copy, Clone)]
@@ -56,6 +57,9 @@ enum PivotRule {
     /// needs few pivots, but it can cycle. It is known as Dantzig's rule, after the inventor of
     /// the simplex method. [Cycling problems in linear programming] describes it, with examples
     /// that cycle.
+    ///
+    /// Ties for the leaving symbol, allowing for rounding, go to the largest coefficient. The
+    /// pivot divides by it, and dividing by a small number magnifies rounding errors.
     ///
     /// [Cycling problems in linear programming]: https://arxiv.org/abs/2101.01805
     Dantzig,
@@ -635,8 +639,8 @@ impl Solver {
     ///
     /// There is no limit on the pivots after that, so finishing relies on Bland's rule.
     fn optimize(&mut self, target: OptimizeTarget) -> Result<(), InternalSolverError> {
-        // The number of pivots needed grows with the number of rows. 5 per row leaves room
-        // for slow progress, but still ends a cycle quickly.
+        // The number of pivots needed grows with the number of rows. Ratatui layouts were measured
+        // at less than 1 per row, so 5 leaves plenty of room but still ends a cycle quickly.
         let max_dantzig_pivots = 5 * self.rows.len();
         let mut pivots = 0;
         loop {
@@ -646,19 +650,21 @@ impl Solver {
                 PivotRule::Bland
             };
             pivots += 1;
-            let entering = {
-                let objective = match target {
-                    OptimizeTarget::Objective => &self.objective,
-                    OptimizeTarget::Artificial => self.artificial.as_ref().unwrap(),
-                };
-                Solver::get_entering_symbol(objective, rule)
+            let objective = match target {
+                OptimizeTarget::Objective => &mut self.objective,
+                OptimizeTarget::Artificial => self.artificial.as_mut().unwrap(),
             };
+            let entering = Solver::get_entering_symbol(objective, rule);
             if entering.kind() == SymbolKind::Invalid {
                 return Ok(());
             }
-            let (leaving, mut row) = self
-                .get_leaving_row(entering)
-                .ok_or(InternalSolverError::ObjectiveUnbounded)?;
+            let Some(leaving) = Solver::get_leaving_symbol(&self.rows, entering, rule) else {
+                // The objective is a sum of penalties, so it can't decrease forever. A coefficient
+                // that says it can is a rounding error.
+                objective.remove(entering);
+                continue;
+            };
+            let mut row = self.rows.remove(&leaving).unwrap();
             // pivot the entering symbol into the basis
             row.solve_for_symbols(leaving, entering);
             self.substitute(entering, &row);
@@ -764,30 +770,64 @@ impl Solver {
             .unwrap_or(Symbol::invalid())
     }
 
-    /// Compute the row which holds the exit symbol for a pivot.
+    /// Compute the exit symbol for a pivot.
     ///
-    /// This method will return an iterator to the row in the row map which holds the exit symbol.
-    /// If no appropriate exit symbol is found, the end() iterator will be returned. This indicates
-    /// that the objective function is unbounded. Ties go to the symbol with the lowest id. Never
-    /// returns a row for an External symbol.
-    fn get_leaving_row(&mut self, entering: Symbol) -> Option<(Symbol, Box<Row>)> {
-        let mut ratio = f64::INFINITY;
-        let mut found = None;
-        for (symbol, row) in &self.rows {
-            if symbol.kind() != SymbolKind::External {
-                let temp = row.coefficient_for(entering);
-                if temp < 0.0 {
-                    let temp_ratio = -row.constant / temp;
-                    let wins_tie =
-                        temp_ratio == ratio && found.is_some_and(|other| *symbol < other);
-                    if temp_ratio < ratio || wins_tie {
-                        ratio = temp_ratio;
-                        found = Some(*symbol);
-                    }
-                }
+    /// This method will return the symbol of the row which limits how far the entering symbol can
+    /// increase, or `None` if no row limits it. Never returns an External symbol.
+    ///
+    /// Near zero coefficients are treated as rounding errors, so they don't limit the entering
+    /// symbol. Negative constants are rounding errors too, and count as zero.
+    ///
+    /// Rounding errors also separate rows that should tie. [`PivotRule::Dantzig`] therefore lets
+    /// every constant be wrong by a small slack, and takes the largest coefficient of all the rows
+    /// that could then be the limit. This is known as the Harris ratio test.
+    fn get_leaving_symbol(
+        rows: &HashMap<Symbol, Box<Row>>,
+        entering: Symbol,
+        rule: PivotRule,
+    ) -> Option<Symbol> {
+        let limits = || {
+            rows.iter()
+                .filter(|(symbol, _)| symbol.kind() != SymbolKind::External)
+                .map(|(symbol, row)| (*symbol, row.constant, -row.coefficient_for(entering)))
+                .filter(|(_, _, coefficient)| *coefficient > 0.0 && !near_zero(*coefficient))
+                .map(|(symbol, constant, coefficient)| (symbol, constant.max(0.0), coefficient))
+        };
+        let leaving = match rule {
+            PivotRule::Dantzig => {
+                let slack = Solver::rounding_slack(rows);
+                let furthest = limits()
+                    .map(|(_, constant, coefficient)| (constant + slack) / coefficient)
+                    .fold(f64::INFINITY, f64::min);
+                limits()
+                    .filter(|(_, constant, coefficient)| constant / coefficient <= furthest)
+                    .max_by(|(a, _, x), (b, _, y)| x.total_cmp(y).then_with(|| b.cmp(a)))
             }
-        }
-        found.map(|s| (s, self.rows.remove(&s).unwrap()))
+            PivotRule::Bland => limits().min_by(|(a, a_constant, x), (b, b_constant, y)| {
+                let ratio = |constant: f64, coefficient: f64| match near_zero(constant) {
+                    true => 0.0,
+                    false => constant / coefficient,
+                };
+                ratio(*a_constant, *x)
+                    .total_cmp(&ratio(*b_constant, *y))
+                    .then_with(|| a.cmp(b))
+            }),
+        };
+        leaving.map(|(symbol, _, _)| symbol)
+    }
+
+    /// How far rounding may have moved the constants.
+    ///
+    /// Larger numbers have larger rounding errors, so this grows with the largest constant. The cap
+    /// limits how far a pivot can break a constraint.
+    fn rounding_slack(rows: &HashMap<Symbol, Box<Row>>) -> f64 {
+        const RELATIVE_SLACK: f64 = 1e-7;
+        const MAX_SLACK: f64 = 1e-3;
+        let largest = rows
+            .values()
+            .map(|row| row.constant.abs())
+            .fold(1.0, f64::max);
+        (largest * RELATIVE_SLACK).min(MAX_SLACK)
     }
 
     /// Compute the leaving row for a marker variable.
@@ -957,5 +997,44 @@ mod tests {
         for (value, expected) in values.into_iter().zip([0.04, 0.0, 1.0, 0.0]) {
             assert!(near_zero(value - expected), "{value} != {expected}");
         }
+    }
+
+    #[rstest]
+    #[case::smallest_ratio_wins(PivotRule::Dantzig, (5.0, -1.0), (8.0, -2.0), C)]
+    #[case::dantzig_breaks_ties_by_coefficient(PivotRule::Dantzig, (1.0, -1.0), (2.0, -2.0), C)]
+    #[case::bland_breaks_ties_by_id(PivotRule::Bland, (1.0, -1.0), (2.0, -2.0), B)]
+    #[case::near_zero_coefficient_is_no_limit(PivotRule::Dantzig, (0.0, -1e-9), (5.0, -1.0), C)]
+    #[case::rounding_does_not_break_ties(PivotRule::Dantzig, (0.0, -1e-3), (1e-5, -1.0), C)]
+    #[case::negative_constant_is_zero(PivotRule::Dantzig, (-1e-5, -1e-3), (0.0, -1.0), C)]
+    #[case::bland_ignores_tiny_constants(PivotRule::Bland, (1e-12, -1.0), (0.0, -1.0), B)]
+    fn leaving_symbol(
+        #[case] rule: PivotRule,
+        #[case] (b_constant, b_coefficient): (f64, f64),
+        #[case] (c_constant, c_coefficient): (f64, f64),
+        #[case] expected: Symbol,
+    ) {
+        let mut b = Row::new(b_constant);
+        b.cells.insert(A, b_coefficient);
+        let mut c = Row::new(c_constant);
+        c.cells.insert(A, c_coefficient);
+        let rows = HashMap::from([(B, Box::new(b)), (C, Box::new(c))]);
+
+        assert_eq!(Solver::get_leaving_symbol(&rows, A, rule), Some(expected));
+    }
+
+    /// Rounding the large strengths leaves a tiny negative coefficient in the objective.
+    #[test]
+    fn rounding_errors_do_not_make_the_objective_unbounded() {
+        let [x, y, z] = [(); 3].map(|()| Variable::new());
+        let mut solver = Solver::new();
+
+        let result = solver.add_constraints([
+            (x + y + z) | EQ(Strength::STRONG) | 0.0,
+            (z - y) | GE(Strength::STRONG) | 4.0,
+            (z - x) | GE(Strength::STRONG) | 3.0,
+            (x - y - z) | GE(Strength::STRONG.mul_f64(100.0)) | 3.0,
+        ]);
+
+        assert!(result.is_ok(), "{result:?}");
     }
 }
