@@ -80,12 +80,20 @@ fn coefficients() -> impl Strategy<Value = Values> {
     })
 }
 
+/// Coefficients that make the solver divide, which brings rounding errors into its arithmetic.
+fn uneven_coefficients() -> impl Strategy<Value = Values> {
+    prop::array::uniform((-3..=3).prop_map(f64::from))
+}
+
 fn whole_number() -> impl Strategy<Value = f64> {
     (-50..=50).prop_map(f64::from)
 }
 
 /// Optional rules can conflict. Required rules all allow `solution`, so they never do.
-fn rule(solution: Values) -> impl Strategy<Value = Rule> {
+fn rule(
+    solution: Values,
+    coefficients: impl Strategy<Value = Values>,
+) -> impl Strategy<Value = Rule> {
     let operator = select(vec![
         RelationalOperator::LessOrEqual,
         RelationalOperator::Equal,
@@ -97,7 +105,7 @@ fn rule(solution: Values) -> impl Strategy<Value = Rule> {
         Strength::STRONG,
         Strength::REQUIRED,
     ]);
-    (coefficients(), operator, whole_number(), strength).prop_map(
+    (coefficients, operator, whole_number(), strength).prop_map(
         move |(coefficients, operator, constant, strength)| {
             let mut rule = Rule {
                 coefficients,
@@ -113,9 +121,9 @@ fn rule(solution: Values) -> impl Strategy<Value = Rule> {
     )
 }
 
-fn rules() -> impl Strategy<Value = Vec<Rule>> {
+fn rules<C: Strategy<Value = Values>>(coefficients: fn() -> C) -> impl Strategy<Value = Vec<Rule>> {
     prop::array::uniform(whole_number())
-        .prop_flat_map(|solution| prop::collection::vec(rule(solution), 1..12))
+        .prop_flat_map(move |solution| prop::collection::vec(rule(solution, coefficients()), 1..12))
 }
 
 struct TestSolver {
@@ -223,7 +231,7 @@ proptest! {
     })]
 
     #[test]
-    fn finds_the_best_solution(rules in rules()) {
+    fn finds_the_best_solution(rules in rules(coefficients)) {
         with_time_limit(move || {
             let (mut test, _) = TestSolver::new(&rules)?;
             check_best(&rules, test.values())
@@ -233,7 +241,10 @@ proptest! {
     /// Skips required equalities: removing one that the others imply can break them, which is a
     /// known solver bug.
     #[test]
-    fn removing_a_constraint_removes_its_effect(mut rules in rules(), removed in any::<Index>()) {
+    fn removing_a_constraint_removes_its_effect(
+        mut rules in rules(coefficients),
+        removed in any::<Index>(),
+    ) {
         let removed = removed.index(rules.len());
         if rules[removed].is_required_equality() {
             return Ok(());
@@ -250,7 +261,7 @@ proptest! {
     /// Each suggestion counts as one more rule, replacing the one before it.
     #[test]
     fn suggested_values_are_followed(
-        mut rules in rules(),
+        mut rules in rules(coefficients),
         suggestions in prop::collection::vec(whole_number(), 1..5),
     ) {
         with_time_limit(move || {
@@ -268,6 +279,28 @@ proptest! {
                 });
                 check_best(&rules, test.values())?;
                 rules.pop();
+            }
+            Ok(())
+        })?;
+    }
+
+    #[test]
+    fn the_same_rules_give_the_same_values(rules in rules(coefficients)) {
+        with_time_limit(move || {
+            let (mut first, _) = TestSolver::new(&rules)?;
+            let (mut second, _) = TestSolver::new(&rules)?;
+            prop_assert_eq!(first.values(), second.values());
+            Ok(())
+        })?;
+    }
+
+    #[test]
+    fn uneven_coefficients_meet_required_rules(rules in rules(uneven_coefficients)) {
+        with_time_limit(move || {
+            let (mut test, _) = TestSolver::new(&rules)?;
+            let values = test.values();
+            for rule in rules.iter().filter(|rule| rule.strength == Strength::REQUIRED) {
+                prop_assert!(rule.error(&values) < 1e-6, "{rule:?} is broken by {values:?}");
             }
             Ok(())
         })?;
