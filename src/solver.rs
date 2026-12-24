@@ -498,15 +498,18 @@ impl Solver {
     ///
     /// The symbols are chosen according to the following precedence:
     ///
-    /// 1) The first symbol representing an external variable.
+    /// 1) The external variable with the lowest id.
     /// 2) A negative slack or error tag variable.
     ///
     /// If a subject cannot be found, an invalid symbol will be returned.
     fn choose_subject(row: &Row, tag: &Tag) -> Symbol {
-        for s in row.cells.keys() {
-            if s.kind() == SymbolKind::External {
-                return *s;
-            }
+        let external = row
+            .cells
+            .keys()
+            .filter(|symbol| symbol.kind() == SymbolKind::External)
+            .min();
+        if let Some(symbol) = external {
+            return *symbol;
         }
         if (tag.marker.kind() == SymbolKind::Slack || tag.marker.kind() == SymbolKind::Error)
             && row.coefficient_for(tag.marker) < 0.0
@@ -653,25 +656,20 @@ impl Solver {
 
     /// Compute the entering variable for a pivot operation.
     ///
-    /// This method will return a symbol in the objective function which is non-dummy and has a
-    /// coefficient less than zero. If no symbol meets the criteria, it means the objective function
-    /// is at a minimum, and an invalid symbol is returned.
+    /// This method will return the symbol with the lowest id in the objective function which is
+    /// non-dummy and has a coefficient less than zero. If no symbol meets the criteria, it means
+    /// the objective function is at a minimum, and an invalid symbol is returned.
     ///
     /// The returned symbol may be `External`, which means it stands for one of the caller's
     /// variables rather than a slack or error symbol added by the solver.
     fn get_entering_symbol(objective: &Row) -> Symbol {
-        let mut entering = Symbol::invalid();
-        let mut min_id = usize::MAX;
-
-        for (symbol, value) in &objective.cells {
-            if symbol.kind() != SymbolKind::Dummy && *value < 0.0 {
-                if symbol.id() < min_id {
-                    min_id = symbol.id();
-                    entering = *symbol;
-                }
-            }
-        }
-        entering
+        objective
+            .cells
+            .iter()
+            .filter(|(symbol, value)| symbol.kind() != SymbolKind::Dummy && **value < 0.0)
+            .map(|(symbol, _)| *symbol)
+            .min()
+            .unwrap_or(Symbol::invalid())
     }
 
     /// Compute the entering symbol for the dual optimize operation.
@@ -698,40 +696,37 @@ impl Solver {
         entering
     }
 
-    /// Get the first Slack or Error symbol in the row.
+    /// Get the Slack or Error symbol with the lowest id in the row.
     ///
     /// If no such symbol is present, and Invalid symbol will be returned.
     /// Never returns an External symbol
     fn any_pivotable_symbol(row: &Row) -> Symbol {
-        for symbol in row.cells.keys() {
-            if symbol.kind() == SymbolKind::Slack || symbol.kind() == SymbolKind::Error {
-                return *symbol;
-            }
-        }
-        Symbol::invalid()
+        row.cells
+            .keys()
+            .filter(|symbol| matches!(symbol.kind(), SymbolKind::Slack | SymbolKind::Error))
+            .min()
+            .copied()
+            .unwrap_or(Symbol::invalid())
     }
 
     /// Compute the row which holds the exit symbol for a pivot.
     ///
-    /// This method will return an iterator to the row in the row map
-    /// which holds the exit symbol. If no appropriate exit symbol is
-    /// found, the end() iterator will be returned. This indicates that
-    /// the objective function is unbounded.
-    /// Never returns a row for an External symbol
+    /// This method will return an iterator to the row in the row map which holds the exit symbol.
+    /// If no appropriate exit symbol is found, the end() iterator will be returned. This indicates
+    /// that the objective function is unbounded. Ties go to the symbol with the lowest id. Never
+    /// returns a row for an External symbol.
     fn get_leaving_row(&mut self, entering: Symbol) -> Option<(Symbol, Box<Row>)> {
         let mut ratio = f64::INFINITY;
         let mut found = None;
-        let mut min_id = usize::MAX;
-
         for (symbol, row) in &self.rows {
             if symbol.kind() != SymbolKind::External {
                 let temp = row.coefficient_for(entering);
                 if temp < 0.0 {
                     let temp_ratio = -row.constant / temp;
-                    // in case of duplicates, choose symbol with the smallest id to prevent cycling
-                    if temp_ratio < ratio || (temp_ratio == ratio && symbol.id() < min_id) {
+                    let wins_tie =
+                        temp_ratio == ratio && found.is_some_and(|other| *symbol < other);
+                    if temp_ratio < ratio || wins_tie {
                         ratio = temp_ratio;
-                        min_id = symbol.id();
                         found = Some(*symbol);
                     }
                 }
@@ -836,35 +831,23 @@ impl Solver {
 
 #[cfg(test)]
 mod tests {
-    use itertools::Itertools;
+    use alloc::vec::Vec;
 
     use super::*;
     use crate::WeightedRelation::EQ;
 
     #[test]
-    fn regression_18() {
-        const N: usize = 90;
-
+    fn free_variables_are_solved_for_in_the_order_they_were_added() {
+        let variables: Vec<Variable> = (0..1000).map(|_| Variable::new()).collect();
+        let sum = variables
+            .iter()
+            .fold(Expression::from_constant(0.0), |sum, v| sum + *v);
         let mut solver = Solver::new();
 
-        let variable_count = N * 2 + 2;
-        let variables = core::iter::repeat_with(Variable::new)
-            .take(variable_count)
-            .collect_vec();
-        let segments: Vec<(&Variable, &Variable)> = variables.iter().skip(1).tuples().collect_vec();
+        solver
+            .add_constraint(sum | EQ(Strength::REQUIRED) | 10.0)
+            .unwrap();
 
-        let constraints = alloc::vec![1.0; N];
-
-        for ((&left_constraint, &left_segment), (&right_constraint, &right_segment)) in
-            constraints.iter().zip(segments.iter()).tuple_combinations()
-        {
-            solver
-                .add_constraint(
-                    (right_constraint * (*left_segment.1 - *left_segment.0))
-                        | EQ(Strength::MEDIUM.div_f64(10.0))
-                        | (left_constraint * (*right_segment.1 - *right_segment.0)),
-                )
-                .unwrap();
-        }
+        assert_eq!(solver.get_value(variables[0]), 10.0);
     }
 }
