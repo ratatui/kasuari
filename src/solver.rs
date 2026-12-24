@@ -37,6 +37,39 @@ enum OptimizeTarget {
     Artificial,
 }
 
+/// How `optimize` chooses the entering symbol, which is the one to increase next.
+///
+/// A symbol with a negative coefficient in the objective lowers the objective as it increases, and
+/// there are often several to choose from. The choice affects how many pivots it takes to reach the
+/// minimum, and whether it gets there at all. Sometimes the chosen symbol has no room to increase,
+/// so the pivot leaves the objective unchanged. A series of those can lead back to where it started
+/// and repeat forever, which is called [cycling].
+///
+/// Ties go to the symbol with the lowest id.
+///
+/// [cycling]: https://en.wikipedia.org/wiki/Simplex_algorithm#Degeneracy:_stalling_and_cycling
+#[derive(Copy, Clone)]
+enum PivotRule {
+    /// Choose the symbol with the most negative coefficient.
+    ///
+    /// This lowers the objective fastest for each unit the symbol increases by, so it usually
+    /// needs few pivots, but it can cycle. It is known as Dantzig's rule, after the inventor of
+    /// the simplex method. [Cycling problems in linear programming] describes it, with examples
+    /// that cycle.
+    ///
+    /// [Cycling problems in linear programming]: https://arxiv.org/abs/2101.01805
+    Dantzig,
+    /// Choose the symbol with the lowest id.
+    ///
+    /// [Bland's rule] is proven never to cycle, as long as ties for the leaving symbol also go to
+    /// the lowest id. The proof assumes exact arithmetic. The solver uses floating point, where
+    /// rounding can hide a tie or create one, so here it makes cycles unlikely, not impossible. It
+    /// ignores how much each pivot helps, so it can need thousands of them.
+    ///
+    /// [Bland's rule]: https://en.wikipedia.org/wiki/Bland%27s_rule
+    Bland,
+}
+
 #[derive(Clone)]
 struct EditInfo {
     tag: Tag,
@@ -593,14 +626,32 @@ impl Solver {
     ///
     /// This method performs iterations of Phase 2 of the simplex method
     /// until the objective function reaches a minimum.
+    ///
+    /// Starts with [`PivotRule::Dantzig`] because it is usually much faster. That can cycle, and
+    /// detecting a cycle would mean remembering every earlier state, so this counts pivots instead.
+    /// Reaching the limit isn't an error: the solver keeps its progress and carries on from the
+    /// same state with [`PivotRule::Bland`] until it reaches the minimum. Switching when there was
+    /// no cycle only costs time.
+    ///
+    /// There is no limit on the pivots after that, so finishing relies on Bland's rule.
     fn optimize(&mut self, target: OptimizeTarget) -> Result<(), InternalSolverError> {
+        // The number of pivots needed grows with the number of rows. 5 per row leaves room
+        // for slow progress, but still ends a cycle quickly.
+        let max_dantzig_pivots = 5 * self.rows.len();
+        let mut pivots = 0;
         loop {
+            let rule = if pivots < max_dantzig_pivots {
+                PivotRule::Dantzig
+            } else {
+                PivotRule::Bland
+            };
+            pivots += 1;
             let entering = {
                 let objective = match target {
                     OptimizeTarget::Objective => &self.objective,
                     OptimizeTarget::Artificial => self.artificial.as_ref().unwrap(),
                 };
-                Solver::get_entering_symbol(objective)
+                Solver::get_entering_symbol(objective, rule)
             };
             if entering.kind() == SymbolKind::Invalid {
                 return Ok(());
@@ -656,20 +707,24 @@ impl Solver {
 
     /// Compute the entering variable for a pivot operation.
     ///
-    /// This method will return the symbol with the lowest id in the objective function which is
+    /// This method will use the rule to choose a symbol in the objective function which is
     /// non-dummy and has a coefficient less than zero. If no symbol meets the criteria, it means
     /// the objective function is at a minimum, and an invalid symbol is returned.
     ///
     /// The returned symbol may be `External`, which means it stands for one of the caller's
     /// variables rather than a slack or error symbol added by the solver.
-    fn get_entering_symbol(objective: &Row) -> Symbol {
-        objective
+    fn get_entering_symbol(objective: &Row, rule: PivotRule) -> Symbol {
+        let improving = objective
             .cells
             .iter()
-            .filter(|(symbol, value)| symbol.kind() != SymbolKind::Dummy && **value < 0.0)
-            .map(|(symbol, _)| *symbol)
-            .min()
-            .unwrap_or(Symbol::invalid())
+            .filter(|(symbol, value)| symbol.kind() != SymbolKind::Dummy && **value < 0.0);
+        let entering = match rule {
+            PivotRule::Dantzig => {
+                improving.min_by(|(a, x), (b, y)| x.total_cmp(y).then_with(|| a.cmp(b)))
+            }
+            PivotRule::Bland => improving.min_by_key(|(symbol, _)| **symbol),
+        };
+        entering.map_or(Symbol::invalid(), |(symbol, _)| *symbol)
     }
 
     /// Compute the entering symbol for the dual optimize operation.
@@ -832,9 +887,12 @@ impl Solver {
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
+    use core::time::Duration;
+
+    use rstest::rstest;
 
     use super::*;
-    use crate::WeightedRelation::EQ;
+    use crate::WeightedRelation::{EQ, GE, LE};
 
     #[test]
     fn free_variables_are_solved_for_in_the_order_they_were_added() {
@@ -849,5 +907,55 @@ mod tests {
             .unwrap();
 
         assert_eq!(solver.get_value(variables[0]), 10.0);
+    }
+
+    const A: Symbol = Symbol::new(1, SymbolKind::Slack);
+    const B: Symbol = Symbol::new(2, SymbolKind::Slack);
+    const C: Symbol = Symbol::new(3, SymbolKind::Slack);
+    const DUMMY: Symbol = Symbol::new(4, SymbolKind::Dummy);
+
+    #[rstest]
+    #[case::dantzig_takes_most_negative(PivotRule::Dantzig, [(A, -1.0), (B, -3.0), (C, -2.0)], B)]
+    #[case::dantzig_breaks_ties_by_id(PivotRule::Dantzig, [(A, -1.0), (B, -3.0), (C, -3.0)], B)]
+    #[case::bland_takes_lowest_id(PivotRule::Bland, [(A, 1.0), (B, -1.0), (C, -3.0)], B)]
+    #[case::dummies_are_skipped(PivotRule::Dantzig, [(A, 1.0), (B, -1.0), (DUMMY, -3.0)], B)]
+    #[case::nothing_improves(PivotRule::Dantzig, [(A, 1.0), (B, 2.0), (C, 3.0)], Symbol::invalid())]
+    fn entering_symbol(
+        #[case] rule: PivotRule,
+        #[case] cells: [(Symbol, f64); 3],
+        #[case] expected: Symbol,
+    ) {
+        let mut objective = Row::new(0.0);
+        objective.cells.extend(cells);
+
+        assert_eq!(Solver::get_entering_symbol(&objective, rule), expected);
+    }
+
+    /// Beale's example, on which Dantzig's rule alone repeats the same six pivots forever.
+    ///
+    /// This is problem 2 in <https://arxiv.org/abs/2101.01805>.
+    #[rstest]
+    #[timeout(Duration::from_secs(10))]
+    fn optimize_escapes_a_cycle() {
+        let [x1, x2, x3, x4] = [(); 4].map(|()| Variable::new());
+        let mut solver = Solver::new();
+
+        solver
+            .add_constraints([
+                x1 | GE(Strength::REQUIRED) | 0.0,
+                x2 | GE(Strength::REQUIRED) | 0.0,
+                x3 | GE(Strength::REQUIRED) | 0.0,
+                x4 | GE(Strength::REQUIRED) | 0.0,
+                (0.25 * x1 - 60.0 * x2 - 0.04 * x3 + 9.0 * x4) | LE(Strength::REQUIRED) | 0.0,
+                (0.5 * x1 - 90.0 * x2 - 0.02 * x3 + 3.0 * x4) | LE(Strength::REQUIRED) | 0.0,
+                x3 | LE(Strength::REQUIRED) | 1.0,
+                (0.75 * x1 - 150.0 * x2 + 0.02 * x3 - 6.0 * x4) | GE(Strength::WEAK) | 100.0,
+            ])
+            .unwrap();
+
+        let values = [x1, x2, x3, x4].map(|variable| solver.get_value(variable));
+        for (value, expected) in values.into_iter().zip([0.04, 0.0, 1.0, 0.0]) {
+            assert!(near_zero(value - expected), "{value} != {expected}");
+        }
     }
 }
