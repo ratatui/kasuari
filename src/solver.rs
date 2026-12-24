@@ -15,8 +15,10 @@ use crate::{
 #[derive(Debug, Copy, Clone, thiserror::Error)]
 #[error("The solver entered an invalid state. If this occurs please report the issue.")]
 pub enum InternalSolverError {
-    #[error("The objective is unbounded.")]
+    /// The solver ran out of pivots before it found the best solution.
+    #[error("Gave up before finding the best solution.")]
     ObjectiveUnbounded,
+    /// No solution was found after a suggested value changed, or the solver ran out of pivots.
     #[error("Dual optimize failed.")]
     DualOptimizeFailed,
     #[error("Failed to find leaving row.")]
@@ -37,6 +39,12 @@ enum OptimizeTarget {
     Artificial,
 }
 
+/// How many pivots per row the solver may make before it gives up and returns an error.
+///
+/// Rounding errors can make the solver pivot forever, and an error is better than a hang. This is
+/// far more than any problem that finished in testing, where the most was 18.
+const MAX_PIVOTS_PER_ROW: usize = 50;
+
 /// How `optimize` chooses the entering symbol, which is the one to increase next.
 ///
 /// A symbol with a negative coefficient in the objective lowers the objective as it increases, and
@@ -49,7 +57,7 @@ enum OptimizeTarget {
 /// symbol, which is the one that reaches zero first and so limits the increase.
 ///
 /// [cycling]: https://en.wikipedia.org/wiki/Simplex_algorithm#Degeneracy:_stalling_and_cycling
-#[derive(Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq)]
 enum PivotRule {
     /// Choose the symbol with the most negative coefficient.
     ///
@@ -72,6 +80,21 @@ enum PivotRule {
     ///
     /// [Bland's rule]: https://en.wikipedia.org/wiki/Bland%27s_rule
     Bland,
+}
+
+impl PivotRule {
+    /// The number of pivots needed grows with the number of rows. Ratatui layouts were measured at
+    /// less than 1 per row, so 5 leaves plenty of room but still ends a cycle quickly.
+    const MAX_DANTZIG_PIVOTS_PER_ROW: usize = 5;
+
+    /// The rule to use after this many pivots, or `None` if it is time to give up.
+    fn after(pivots: usize, rows: usize) -> Option<Self> {
+        match pivots / rows.max(1) {
+            0..Self::MAX_DANTZIG_PIVOTS_PER_ROW => Some(Self::Dantzig),
+            Self::MAX_DANTZIG_PIVOTS_PER_ROW..MAX_PIVOTS_PER_ROW => Some(Self::Bland),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -633,23 +656,16 @@ impl Solver {
     ///
     /// Starts with [`PivotRule::Dantzig`] because it is usually much faster. That can cycle, and
     /// detecting a cycle would mean remembering every earlier state, so this counts pivots instead.
-    /// Reaching the limit isn't an error: the solver keeps its progress and carries on from the
-    /// same state with [`PivotRule::Bland`] until it reaches the minimum. Switching when there was
-    /// no cycle only costs time.
+    /// Reaching the first limit isn't an error: the solver keeps its progress and carries on from
+    /// the same state with [`PivotRule::Bland`]. Switching when there was no cycle only costs time.
     ///
-    /// There is no limit on the pivots after that, so finishing relies on Bland's rule.
+    /// Bland's rule could still cycle because of rounding, so reaching [`MAX_PIVOTS_PER_ROW`]
+    /// returns an error. The solver is then part way through and shouldn't be used again.
     fn optimize(&mut self, target: OptimizeTarget) -> Result<(), InternalSolverError> {
-        // The number of pivots needed grows with the number of rows. Ratatui layouts were measured
-        // at less than 1 per row, so 5 leaves plenty of room but still ends a cycle quickly.
-        let max_dantzig_pivots = 5 * self.rows.len();
         let mut pivots = 0;
         loop {
-            let rule = if pivots < max_dantzig_pivots {
-                PivotRule::Dantzig
-            } else {
-                PivotRule::Bland
-            };
-            pivots += 1;
+            let rule = PivotRule::after(pivots, self.rows.len())
+                .ok_or(InternalSolverError::ObjectiveUnbounded)?;
             let objective = match target {
                 OptimizeTarget::Objective => &mut self.objective,
                 OptimizeTarget::Artificial => self.artificial.as_mut().unwrap(),
@@ -665,6 +681,7 @@ impl Solver {
                 continue;
             };
             let mut row = self.rows.remove(&leaving).unwrap();
+            pivots += 1;
             // pivot the entering symbol into the basis
             row.solve_for_symbols(leaving, entering);
             self.substitute(entering, &row);
@@ -682,7 +699,11 @@ impl Solver {
     /// function is optimal, but not feasible. This method will perform
     /// an iteration of the dual simplex method to make the solution both
     /// optimal and feasible.
+    ///
+    /// This can also cycle, so it returns an error after [`MAX_PIVOTS_PER_ROW`].
     fn dual_optimize(&mut self) -> Result<(), InternalSolverError> {
+        let max_pivots = MAX_PIVOTS_PER_ROW * self.rows.len();
+        let mut pivots = 0;
         while let Some(leaving) = self.infeasible_rows.pop() {
             let row = if let Entry::Occupied(entry) = self.rows.entry(leaving) {
                 if entry.get().constant < 0.0 {
@@ -695,9 +716,10 @@ impl Solver {
             };
             if let Some(mut row) = row {
                 let entering = self.get_dual_entering_symbol(&row);
-                if entering.kind() == SymbolKind::Invalid {
+                if entering.kind() == SymbolKind::Invalid || pivots == max_pivots {
                     return Err(InternalSolverError::DualOptimizeFailed);
                 }
+                pivots += 1;
                 // pivot the entering symbol into the basis
                 row.solve_for_symbols(leaving, entering);
                 self.substitute(entering, &row);
@@ -947,6 +969,16 @@ mod tests {
             .unwrap();
 
         assert_eq!(solver.get_value(variables[0]), 10.0);
+    }
+
+    #[rstest]
+    #[case::starts_with_dantzig(0, Some(PivotRule::Dantzig))]
+    #[case::last_dantzig(14, Some(PivotRule::Dantzig))]
+    #[case::first_bland(15, Some(PivotRule::Bland))]
+    #[case::last_bland(149, Some(PivotRule::Bland))]
+    #[case::gives_up(150, None)]
+    fn pivot_rule_with_three_rows(#[case] pivots: usize, #[case] expected: Option<PivotRule>) {
+        assert_eq!(PivotRule::after(pivots, 3), expected);
     }
 
     const A: Symbol = Symbol::new(1, SymbolKind::Slack);
