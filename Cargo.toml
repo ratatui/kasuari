@@ -49,4 +49,5 @@ document-features = { version = "0.2", optional = true }
 all-features = true
 
 [dev-dependencies]
+proptest = { version = "1.11", default-features = false, features = ["std"] }
 rstest = "0.28"
