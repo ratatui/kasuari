@@ -9,11 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.14](https://github.com/ratatui/kasuari/compare/v0.4.13...v0.4.14) - 2026-12-25
 
+### Changed
+
+- When several solutions are equally good, the solver may settle on a different one than before. The same steps now give the same values on every run.
+- If the solver can't finish, it now returns `ObjectiveUnbounded` or `DualOptimizeFailed` instead of hanging. The `ObjectiveUnbounded` message is now "Gave up before finding the best solution."
+- Problems that mix very large and very small coefficients, such as 60,000 and 1e-6, may now give a result that breaks a required constraint, where they used to return an error.
+
 ### Fixed
 
 - *(solver)* break ties by symbol id when removing constraints ([#75](https://github.com/ratatui/kasuari/pull/75))
 - *(solver)* keep constraints intact after a rejection or removal ([#73](https://github.com/ratatui/kasuari/pull/73))
+  - `suggest_value` no longer fails with `DualOptimizeFailed` because of small rounding errors or cycling.
 - *(solver)* prevent infinite loops ([#24](https://github.com/ratatui/kasuari/pull/24))
+  - Constraints that can be met no longer fail with `ObjectiveUnbounded` because of rounding errors.
 - remove import of deprecated `core::f64` constants ([#70](https://github.com/ratatui/kasuari/pull/70))
 
 ### Other
