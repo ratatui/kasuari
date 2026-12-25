@@ -1,3 +1,87 @@
+//! The Cassowary solver, and how it avoids pivoting forever.
+//!
+//! The solver keeps its constraints as rows, and an objective: the total penalty for constraints
+//! that aren't met. It lowers the objective one [pivot] at a time, using the [simplex algorithm].
+//! Each pivot makes two choices:
+//!
+//! - The *entering* symbol is the one to increase. It must have a negative coefficient in the
+//!   objective, so that increasing it lowers the objective.
+//! - The *leaving* symbol is the one that reaches zero first, and so limits the increase.
+//!
+//! There are often several candidates for each. These choices decide how many pivots it takes to
+//! reach the minimum, whether it gets there at all, and how large the rounding errors become.
+//!
+//! # Cycling
+//!
+//! Sometimes the entering symbol has no room to increase, so the pivot leaves the objective
+//! unchanged. A series of those can lead back to an earlier state and repeat forever, which is
+//! called [cycling].
+//!
+//! Taking the first candidate found would leave the choice to the order of a `HashMap`, which
+//! changes from run to run. The same constraints could then solve on one run and hang on the next,
+//! or give different values when several solutions are equally good. Every choice made while adding
+//! a constraint therefore has a fixed order, with the symbol id as the last resort. Removing a
+//! constraint and suggesting a value still have ties that depend on the order of a `HashMap`.
+//!
+//! # Two rules
+//!
+//! *Dantzig's rule* takes the entering symbol with the most negative coefficient, which lowers the
+//! objective fastest for each unit of increase. It usually needs few pivots, but it can cycle.
+//! [Cycling problems in linear programming] describes it, with examples that cycle.
+//!
+//! [*Bland's rule*] takes the lowest symbol id for both choices. It is proven never to cycle, but
+//! it ignores how much each pivot helps, so it can need thousands of them. For a ratatui layout of
+//! 29 `Min(12)` segments with `Flex::SpaceEvenly`, it took 9,646 pivots where Dantzig's rule took
+//! 33.
+//!
+//! [`Solver::optimize`] starts with Dantzig's rule, and switches to Bland's rule after
+//! [`PivotRule::MAX_DANTZIG_PIVOTS_PER_ROW`]. Detecting a cycle directly would mean remembering
+//! every earlier state, so the pivot count stands in for it. Switching isn't an error: the solver
+//! keeps its progress and carries on from the same state. If there was no cycle, it only costs
+//! time.
+//!
+//! # Giving up
+//!
+//! The proof for Bland's rule assumes exact arithmetic. The solver uses floating point, where
+//! rounding can hide a tie or create one, so here the rule makes cycles unlikely, not impossible.
+//! [`Solver::dual_optimize`], which runs after a value is suggested, uses neither rule and does
+//! cycle for some inputs.
+//!
+//! Both loops therefore return an error after [`MAX_PIVOTS_PER_ROW`], because an error is better
+//! than a hang. The solver is then part way through a change and shouldn't be used again. The limit
+//! counts pivots, not cycles, so it also stops a solver that never repeats a state. It grows with
+//! the number of rows because the number of pivots needed does too.
+//!
+//! # Rounding errors
+//!
+//! Values that should be zero often end up slightly above or below it. Treating those as real
+//! causes two problems.
+//!
+//! The first is in the objective. Strengths go up to about 1e9, so a coefficient that should be
+//! zero can be around -1e-8. That looks like a way to improve a solution that is already the best,
+//! and there may be no row to limit it. The objective is a sum of penalties, so it can't decrease
+//! forever. A coefficient that says it can must be a rounding error, so the solver removes it.
+//!
+//! The second is in the choice of leaving symbol. The pivot divides by the coefficient in that
+//! symbol's row, so a small one magnifies the rounding errors in every row. Rounding errors also
+//! separate rows that should tie, so a small coefficient can win by accident. Some large ratatui
+//! layouts then took thousands of pivots, or gave segments the wrong size.
+//!
+//! With Dantzig's rule, the solver uses the *Harris ratio test*, from [Pivot selection methods of
+//! the Devex LP code]. It lets every constant be wrong by a small slack, and takes the largest
+//! coefficient of all the rows that could then be the limit. With Bland's rule it can't, because
+//! that only avoids cycles if ties go to the lowest id.
+//!
+//! The trade-off is that a solver whose values are already badly rounded, for example from
+//! coefficients that range from 1e-6 to 60,000, can return a wrong answer instead of an error.
+//!
+//! [pivot]: https://en.wikipedia.org/wiki/Simplex_algorithm#Pivot_operations
+//! [simplex algorithm]: https://en.wikipedia.org/wiki/Simplex_algorithm
+//! [cycling]: https://en.wikipedia.org/wiki/Simplex_algorithm#Degeneracy:_stalling_and_cycling
+//! [*Bland's rule*]: https://en.wikipedia.org/wiki/Bland%27s_rule
+//! [Cycling problems in linear programming]: https://arxiv.org/abs/2101.01805
+//! [Pivot selection methods of the Devex LP code]: https://doi.org/10.1007/BF01580108
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -16,6 +100,9 @@ use crate::{
 #[error("The solver entered an invalid state. If this occurs please report the issue.")]
 pub enum InternalSolverError {
     /// The solver ran out of pivots before it found the best solution.
+    ///
+    /// The name is from when this meant the objective could decrease forever, which only rounding
+    /// errors can cause. Adding a better named variant would be a breaking change.
     #[error("Gave up before finding the best solution.")]
     ObjectiveUnbounded,
     /// No solution was found after a suggested value changed, or the solver ran out of pivots.
@@ -41,50 +128,29 @@ enum OptimizeTarget {
 
 /// How many pivots per row the solver may make before it gives up and returns an error.
 ///
-/// Rounding errors can make the solver pivot forever, and an error is better than a hang. This is
-/// far more than any problem that finished in testing, where the most was 18.
+/// This is far more than any problem that finished in testing, where the most was 18. See
+/// [Giving up](self#giving-up).
 const MAX_PIVOTS_PER_ROW: usize = 50;
 
-/// How `optimize` chooses the entering symbol, which is the one to increase next.
+/// How `optimize` chooses the entering symbol, and breaks ties for the leaving symbol.
 ///
-/// A symbol with a negative coefficient in the objective lowers the objective as it increases, and
-/// there are often several to choose from. The choice affects how many pivots it takes to reach the
-/// minimum, and whether it gets there at all. Sometimes the chosen symbol has no room to increase,
-/// so the pivot leaves the objective unchanged. A series of those can lead back to where it started
-/// and repeat forever, which is called [cycling].
-///
-/// Ties for the entering symbol go to the lowest id. The rule also decides ties for the leaving
-/// symbol, which is the one that reaches zero first and so limits the increase.
-///
-/// [cycling]: https://en.wikipedia.org/wiki/Simplex_algorithm#Degeneracy:_stalling_and_cycling
+/// Ties for the entering symbol go to the lowest id. See [Two rules](self#two-rules) for why there
+/// are two.
 #[derive(Debug, Copy, Clone, PartialEq)]
 enum PivotRule {
-    /// Choose the symbol with the most negative coefficient.
+    /// Choose the symbol with the most negative coefficient. Fast, but can cycle.
     ///
-    /// This lowers the objective fastest for each unit the symbol increases by, so it usually
-    /// needs few pivots, but it can cycle. It is known as Dantzig's rule, after the inventor of
-    /// the simplex method. [Cycling problems in linear programming] describes it, with examples
-    /// that cycle.
-    ///
-    /// Ties for the leaving symbol, allowing for rounding, go to the largest coefficient. The
-    /// pivot divides by it, and dividing by a small number magnifies rounding errors.
-    ///
-    /// [Cycling problems in linear programming]: https://arxiv.org/abs/2101.01805
+    /// Ties for the leaving symbol, allowing for rounding, go to the largest coefficient.
     Dantzig,
-    /// Choose the symbol with the lowest id.
+    /// Choose the symbol with the lowest id. Slow, but only cycles because of rounding errors.
     ///
-    /// [Bland's rule] is proven never to cycle, as long as ties for the leaving symbol also go to
-    /// the lowest id. The proof assumes exact arithmetic. The solver uses floating point, where
-    /// rounding can hide a tie or create one, so here it makes cycles unlikely, not impossible. It
-    /// ignores how much each pivot helps, so it can need thousands of them.
-    ///
-    /// [Bland's rule]: https://en.wikipedia.org/wiki/Bland%27s_rule
+    /// Ties for the leaving symbol must also go to the lowest id, or it can cycle anyway.
     Bland,
 }
 
 impl PivotRule {
-    /// The number of pivots needed grows with the number of rows. Ratatui layouts were measured at
-    /// less than 1 per row, so 5 leaves plenty of room but still ends a cycle quickly.
+    /// Random ratatui layouts of 3 to 60 segments needed at most 0.43 pivots per row, so 5 leaves
+    /// plenty of room but still ends a cycle quickly.
     const MAX_DANTZIG_PIVOTS_PER_ROW: usize = 5;
 
     /// The rule to use after this many pivots, or `None` if it is time to give up.
@@ -562,6 +628,10 @@ impl Solver {
     /// 2) A negative slack or error tag variable.
     ///
     /// If a subject cannot be found, an invalid symbol will be returned.
+    ///
+    /// When several solutions are equally good, this choice affects which one the solver finds.
+    /// Choosing by id means that adding the same constraints in the same order gives the same
+    /// values.
     fn choose_subject(row: &Row, tag: &Tag) -> Symbol {
         let external = row
             .cells
@@ -654,13 +724,8 @@ impl Solver {
     /// This method performs iterations of Phase 2 of the simplex method
     /// until the objective function reaches a minimum.
     ///
-    /// Starts with [`PivotRule::Dantzig`] because it is usually much faster. That can cycle, and
-    /// detecting a cycle would mean remembering every earlier state, so this counts pivots instead.
-    /// Reaching the first limit isn't an error: the solver keeps its progress and carries on from
-    /// the same state with [`PivotRule::Bland`]. Switching when there was no cycle only costs time.
-    ///
-    /// Bland's rule could still cycle because of rounding, so reaching [`MAX_PIVOTS_PER_ROW`]
-    /// returns an error. The solver is then part way through and shouldn't be used again.
+    /// Starts with [`PivotRule::Dantzig`], switches to [`PivotRule::Bland`] if that takes too long,
+    /// and then returns an error if it reaches [`MAX_PIVOTS_PER_ROW`]. See the [module docs](self).
     fn optimize(&mut self, target: OptimizeTarget) -> Result<(), InternalSolverError> {
         let mut pivots = 0;
         loop {
@@ -700,7 +765,8 @@ impl Solver {
     /// an iteration of the dual simplex method to make the solution both
     /// optimal and feasible.
     ///
-    /// This can also cycle, so it returns an error after [`MAX_PIVOTS_PER_ROW`].
+    /// This can cycle, and has no second rule to switch to, so it returns an error after
+    /// [`MAX_PIVOTS_PER_ROW`]. See [Giving up](self#giving-up).
     fn dual_optimize(&mut self) -> Result<(), InternalSolverError> {
         let max_pivots = MAX_PIVOTS_PER_ROW * self.rows.len();
         let mut pivots = 0;
@@ -763,6 +829,8 @@ impl Solver {
     /// If no symbol is found which meats the criteria, an invalid symbol
     /// is returned.
     /// Could return an External symbol
+    ///
+    /// Ties go to the first symbol found, so the choice can change from run to run.
     fn get_dual_entering_symbol(&self, row: &Row) -> Symbol {
         let mut entering = Symbol::invalid();
         let mut ratio = f64::INFINITY;
@@ -783,6 +851,9 @@ impl Solver {
     ///
     /// If no such symbol is present, and Invalid symbol will be returned.
     /// Never returns an External symbol
+    ///
+    /// Any of them would do. As in [`Solver::choose_subject`], choosing by id gives the same values
+    /// on every run.
     fn any_pivotable_symbol(row: &Row) -> Symbol {
         row.cells
             .keys()
@@ -797,12 +868,12 @@ impl Solver {
     /// This method will return the symbol of the row which limits how far the entering symbol can
     /// increase, or `None` if no row limits it. Never returns an External symbol.
     ///
-    /// Near zero coefficients are treated as rounding errors, so they don't limit the entering
-    /// symbol. Negative constants are rounding errors too, and count as zero.
+    /// The limit for a row is its constant divided by the entering symbol's coefficient. Near zero
+    /// coefficients are treated as rounding errors, so they don't limit the entering symbol.
+    /// Negative constants are rounding errors too, and count as zero.
     ///
-    /// Rounding errors also separate rows that should tie. [`PivotRule::Dantzig`] therefore lets
-    /// every constant be wrong by a small slack, and takes the largest coefficient of all the rows
-    /// that could then be the limit. This is known as the Harris ratio test.
+    /// [`PivotRule::Dantzig`] uses the Harris ratio test, and [`PivotRule::Bland`] the smallest
+    /// limit. See [Rounding errors](self#rounding-errors) for why.
     fn get_leaving_symbol(
         rows: &HashMap<Symbol, Box<Row>>,
         entering: Symbol,
@@ -841,7 +912,8 @@ impl Solver {
     /// How far rounding may have moved the constants.
     ///
     /// Larger numbers have larger rounding errors, so this grows with the largest constant. The cap
-    /// limits how far a pivot can break a constraint.
+    /// limits how far a pivot can break a constraint. Ratatui solves in hundredths of a cell, so
+    /// the cap is 1/100,000 of a cell there.
     fn rounding_slack(rows: &HashMap<Symbol, Box<Row>>) -> f64 {
         const RELATIVE_SLACK: f64 = 1e-7;
         const MAX_SLACK: f64 = 1e-3;
