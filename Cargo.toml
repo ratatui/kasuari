@@ -50,4 +50,4 @@ all-features = true
 
 [dev-dependencies]
 proptest = { version = "1.11", default-features = false, features = ["std"] }
-rstest = "0.28"
+rstest = "0.29"
