@@ -20,7 +20,7 @@ pub enum SymbolKind {
 }
 
 impl Symbol {
-    pub fn new(id: usize, kind: SymbolKind) -> Symbol {
+    pub const fn new(id: usize, kind: SymbolKind) -> Symbol {
         Symbol(id, kind)
     }
 
