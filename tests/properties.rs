@@ -277,11 +277,21 @@ proptest! {
     }
 
     #[test]
-    fn the_same_rules_give_the_same_values(rules in rules(coefficients)) {
+    fn the_same_steps_give_the_same_values(
+        rules in rules(coefficients),
+        suggestion in whole_number(),
+        removed in any::<Index>(),
+    ) {
         with_time_limit(move || {
-            let (mut first, _) = TestSolver::new(&rules)?;
-            let (mut second, _) = TestSolver::new(&rules)?;
-            prop_assert_eq!(first.values(), second.values());
+            let solve = || {
+                let (mut test, constraints) = TestSolver::new(&rules)?;
+                let a = test.variables[0];
+                test.solver.add_edit_variable(a, Strength::STRONG).unwrap();
+                test.solver.suggest_value(a, suggestion).unwrap();
+                test.solver.remove_constraint(removed.get(&constraints)).unwrap();
+                Ok::<_, TestCaseError>(test.values())
+            };
+            prop_assert_eq!(solve()?, solve()?);
             Ok(())
         })?;
     }

@@ -19,9 +19,8 @@
 //!
 //! Taking the first candidate found would leave the choice to the order of a `HashMap`, which
 //! changes from run to run. The same constraints could then solve on one run and hang on the next,
-//! or give different values when several solutions are equally good. Every choice made while adding
-//! a constraint or suggesting a value therefore has a fixed order, with the symbol id as the last
-//! resort. Removing a constraint still has ties that depend on the order of a `HashMap`.
+//! or give different values when several solutions are equally good. Every choice
+//! therefore has a fixed order, with the symbol id as the last resort.
 //!
 //! # Two rules
 //!
@@ -949,42 +948,33 @@ impl Solver {
     /// 3) The row with a restricted basic variable and the smallest ratio of constant /
     ///    coefficient.
     ///
-    /// 4) The last unrestricted row which contains the marker.
+    /// 4) An unrestricted row which contains the marker.
+    ///
+    /// Ties go to the symbol with the lowest id.
     ///
     /// If the marker does not exist in any row, the row map end() iterator
     /// will be returned. This indicates an internal solver error since
     /// the marker *should* exist somewhere in the tableau.
     fn get_marker_leaving_row(&mut self, marker: Symbol) -> Option<(Symbol, Box<Row>)> {
-        let mut r1 = f64::INFINITY;
-        let mut r2 = r1;
-        let mut dummy = None;
-        let mut first = None;
-        let mut second = None;
-        let mut third = None;
-        for (symbol, row) in &self.rows {
-            let c = row.coefficient_for(marker);
-            if c == 0.0 {
-                continue;
-            }
-            if symbol.kind() == SymbolKind::Dummy {
-                dummy = Some(*symbol);
-            } else if symbol.kind() == SymbolKind::External {
-                third = Some(*symbol);
-            } else if c < 0.0 {
-                let r = -row.constant / c;
-                if r < r1 {
-                    r1 = r;
-                    first = Some(*symbol);
-                }
-            } else {
-                let r = row.constant / c;
-                if r < r2 {
-                    r2 = r;
-                    second = Some(*symbol);
-                }
-            }
-        }
-        dummy.or(first).or(second).or(third).and_then(|s| {
+        let candidates = self.rows.iter().filter_map(|(symbol, row)| {
+            let coefficient = row.coefficient_for(marker);
+            let ratio = row.constant / coefficient;
+            let (case, ratio) = match symbol.kind() {
+                _ if coefficient == 0.0 => return None,
+                SymbolKind::Dummy => (1, 0.0),
+                SymbolKind::External => (4, 0.0),
+                _ if coefficient < 0.0 => (2, -ratio),
+                _ => (3, ratio),
+            };
+            Some((case, ratio, *symbol))
+        });
+        let leaving = candidates.min_by(|(a_case, a_ratio, a), (b_case, b_ratio, b)| {
+            a_case
+                .cmp(b_case)
+                .then_with(|| a_ratio.total_cmp(b_ratio))
+                .then_with(|| a.cmp(b))
+        });
+        leaving.and_then(|(_, _, s)| {
             if s.kind() == SymbolKind::External && self.rows[&s].constant != 0.0 {
                 let v = self.var_for_symbol[&s];
                 self.var_changed(v);
@@ -1196,6 +1186,24 @@ mod tests {
         let (leaving, _) = solver.get_marker_leaving_row(A).unwrap();
 
         assert_eq!(leaving, DUMMY);
+    }
+
+    #[rstest]
+    #[case::dummies(SymbolKind::Dummy, 1.0)]
+    #[case::limits_increase(SymbolKind::Slack, -1.0)]
+    #[case::limits_decrease(SymbolKind::Slack, 1.0)]
+    #[case::external(SymbolKind::External, 1.0)]
+    fn removing_a_constraint_breaks_ties_by_id(#[case] kind: SymbolKind, #[case] coefficient: f64) {
+        let mut row = Row::new(0.0);
+        row.cells.insert(A, coefficient);
+        let mut solver = Solver::new();
+        solver.rows = (2..10)
+            .map(|id| (Symbol::new(id, kind), Box::new(row.clone())))
+            .collect();
+
+        let (leaving, _) = solver.get_marker_leaving_row(A).unwrap();
+
+        assert_eq!(leaving, Symbol::new(2, kind));
     }
 
     #[test]
