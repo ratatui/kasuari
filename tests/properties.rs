@@ -12,6 +12,7 @@ use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
 use std::{fmt, thread};
 
+use kasuari::WeightedRelation::GE;
 use kasuari::{Constraint, Expression, RelationalOperator, Solver, Strength, Term, Variable};
 use proptest::prelude::*;
 use proptest::sample::{select, Index};
@@ -34,10 +35,6 @@ impl Rule {
         (0..NAMES.len())
             .map(|i| self.coefficients[i] * values[i])
             .sum()
-    }
-
-    fn is_required_equality(&self) -> bool {
-        self.strength == Strength::REQUIRED && self.operator == RelationalOperator::Equal
     }
 
     /// How far the values are from meeting this rule.
@@ -238,17 +235,12 @@ proptest! {
         })?;
     }
 
-    /// Skips required equalities: removing one that the others imply can break them, which is a
-    /// known solver bug.
     #[test]
     fn removing_a_constraint_removes_its_effect(
         mut rules in rules(coefficients),
         removed in any::<Index>(),
     ) {
         let removed = removed.index(rules.len());
-        if rules[removed].is_required_equality() {
-            return Ok(());
-        }
         with_time_limit(move || {
             let (mut test, constraints) = TestSolver::new(&rules)?;
             let result = test.solver.remove_constraint(&constraints[removed]);
@@ -295,9 +287,33 @@ proptest! {
     }
 
     #[test]
-    fn uneven_coefficients_meet_required_rules(rules in rules(uneven_coefficients)) {
+    fn a_rejected_constraint_has_no_effect(mut rules in rules(coefficients)) {
+        with_time_limit(move || {
+            rules.push(Rule {
+                coefficients: [1.0, 0.0, 0.0, 0.0],
+                operator: RelationalOperator::LessOrEqual,
+                constant: 100.0,
+                strength: Strength::REQUIRED,
+            });
+            let (mut test, _) = TestSolver::new(&rules)?;
+            let a = test.variables[0];
+            let result = test.solver.add_constraint(a | GE(Strength::REQUIRED) | 101.0);
+            prop_assert!(result.is_err());
+            check_best(&rules, test.values())
+        })?;
+    }
+
+    #[test]
+    fn uneven_coefficients_meet_required_rules(
+        rules in rules(uneven_coefficients),
+        suggestion in whole_number(),
+    ) {
         with_time_limit(move || {
             let (mut test, _) = TestSolver::new(&rules)?;
+            let a = test.variables[0];
+            test.solver.add_edit_variable(a, Strength::STRONG).unwrap();
+            let result = test.solver.suggest_value(a, suggestion);
+            prop_assert!(result.is_ok(), "suggesting {suggestion}: {result:?}");
             let values = test.values();
             for rule in rules.iter().filter(|rule| rule.strength == Strength::REQUIRED) {
                 prop_assert!(rule.error(&values) < 1e-6, "{rule:?} is broken by {values:?}");

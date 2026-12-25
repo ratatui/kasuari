@@ -20,8 +20,8 @@
 //! Taking the first candidate found would leave the choice to the order of a `HashMap`, which
 //! changes from run to run. The same constraints could then solve on one run and hang on the next,
 //! or give different values when several solutions are equally good. Every choice made while adding
-//! a constraint therefore has a fixed order, with the symbol id as the last resort. Removing a
-//! constraint and suggesting a value still have ties that depend on the order of a `HashMap`.
+//! a constraint or suggesting a value therefore has a fixed order, with the symbol id as the last
+//! resort. Removing a constraint still has ties that depend on the order of a `HashMap`.
 //!
 //! # Two rules
 //!
@@ -44,8 +44,8 @@
 //!
 //! The proof for Bland's rule assumes exact arithmetic. The solver uses floating point, where
 //! rounding can hide a tie or create one, so here the rule makes cycles unlikely, not impossible.
-//! [`Solver::dual_optimize`], which runs after a value is suggested, uses neither rule and does
-//! cycle for some inputs.
+//! [`Solver::dual_optimize`], which runs after a value is suggested, always uses the equivalent of
+//! Bland's rule: the lowest id among the rows to fix, and among tied entering symbols.
 //!
 //! Both loops therefore return an error after [`MAX_PIVOTS_PER_ROW`], because an error is better
 //! than a hang. The solver is then part way through a change and shouldn't be used again. The limit
@@ -670,11 +670,20 @@ impl Solver {
         let success = near_zero(self.artificial.as_ref().unwrap().constant);
         self.artificial = None;
 
+        if !success {
+            // Only the artificial variable's own row depends on the rejected constraint, so
+            // dropping it leaves the constraints as they were. The pivots above ignored the
+            // objective, so minimize that again.
+            self.rows.remove(&art);
+            self.optimize(OptimizeTarget::Objective)?;
+            return Ok(false);
+        }
+
         // If the artificial variable is basic, pivot the row so that
         // it becomes basic. If the row is constant, exit early.
         if let Some(mut row) = self.rows.remove(&art) {
             if row.cells.is_empty() {
-                return Ok(success);
+                return Ok(true);
             }
             let entering = Solver::any_pivotable_symbol(&row); // never External
             if entering.kind() == SymbolKind::Invalid {
@@ -690,7 +699,7 @@ impl Solver {
             row.remove(art);
         }
         self.objective.remove(art);
-        Ok(success)
+        Ok(true)
     }
 
     /// Substitute the parametric symbol with the given row.
@@ -770,9 +779,10 @@ impl Solver {
     fn dual_optimize(&mut self) -> Result<(), InternalSolverError> {
         let max_pivots = MAX_PIVOTS_PER_ROW * self.rows.len();
         let mut pivots = 0;
-        while let Some(leaving) = self.infeasible_rows.pop() {
+        while let Some(leaving) = self.infeasible_rows.iter().copied().min() {
+            self.infeasible_rows.retain(|symbol| *symbol != leaving);
             let row = if let Entry::Occupied(entry) = self.rows.entry(leaving) {
-                if entry.get().constant < 0.0 {
+                if entry.get().constant < 0.0 && !near_zero(entry.get().constant) {
                     Some(entry.remove())
                 } else {
                     None
@@ -830,7 +840,7 @@ impl Solver {
     /// is returned.
     /// Could return an External symbol
     ///
-    /// Ties go to the first symbol found, so the choice can change from run to run.
+    /// Ties go to the symbol with the lowest id.
     fn get_dual_entering_symbol(&self, row: &Row) -> Symbol {
         let mut entering = Symbol::invalid();
         let mut ratio = f64::INFINITY;
@@ -838,7 +848,7 @@ impl Solver {
             if *value > 0.0 && symbol.kind() != SymbolKind::Dummy {
                 let coeff = self.objective.coefficient_for(*symbol);
                 let r = coeff / *value;
-                if r < ratio {
+                if r < ratio || (r == ratio && *symbol < entering) {
                     ratio = r;
                     entering = *symbol;
                 }
@@ -930,13 +940,16 @@ impl Solver {
     /// which holds the given marker variable. The row will be chosen
     /// according to the following precedence:
     ///
-    /// 1) The row with a restricted basic varible and a negative coefficient for the marker with
+    /// 1) A row with a basic dummy variable. That is another required equality, which only holds
+    ///    while the dummy is zero. Its constant is already zero, so no values change.
+    ///
+    /// 2) The row with a restricted basic varible and a negative coefficient for the marker with
     ///    the smallest ratio of -constant / coefficient.
     ///
-    /// 2) The row with a restricted basic variable and the smallest ratio of constant /
+    /// 3) The row with a restricted basic variable and the smallest ratio of constant /
     ///    coefficient.
     ///
-    /// 3) The last unrestricted row which contains the marker.
+    /// 4) The last unrestricted row which contains the marker.
     ///
     /// If the marker does not exist in any row, the row map end() iterator
     /// will be returned. This indicates an internal solver error since
@@ -944,6 +957,7 @@ impl Solver {
     fn get_marker_leaving_row(&mut self, marker: Symbol) -> Option<(Symbol, Box<Row>)> {
         let mut r1 = f64::INFINITY;
         let mut r2 = r1;
+        let mut dummy = None;
         let mut first = None;
         let mut second = None;
         let mut third = None;
@@ -952,7 +966,9 @@ impl Solver {
             if c == 0.0 {
                 continue;
             }
-            if symbol.kind() == SymbolKind::External {
+            if symbol.kind() == SymbolKind::Dummy {
+                dummy = Some(*symbol);
+            } else if symbol.kind() == SymbolKind::External {
                 third = Some(*symbol);
             } else if c < 0.0 {
                 let r = -row.constant / c;
@@ -968,7 +984,7 @@ impl Solver {
                 }
             }
         }
-        first.or(second).or(third).and_then(|s| {
+        dummy.or(first).or(second).or(third).and_then(|s| {
             if s.kind() == SymbolKind::External && self.rows[&s].constant != 0.0 {
                 let v = self.var_for_symbol[&s];
                 self.var_changed(v);
@@ -1140,5 +1156,64 @@ mod tests {
         ]);
 
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn rejected_constraint_does_not_change_the_solver() {
+        let x = Variable::new();
+        let mut solver = Solver::new();
+        solver
+            .add_constraints([
+                x | GE(Strength::REQUIRED) | 0.0,
+                x | LE(Strength::REQUIRED) | 5.0,
+                x | EQ(Strength::WEAK) | 1.0,
+            ])
+            .unwrap();
+
+        let rejected = solver.add_constraint(x | GE(Strength::REQUIRED) | 10.0);
+
+        assert!(matches!(
+            rejected,
+            Err(AddConstraintError::UnsatisfiableConstraint)
+        ));
+        assert_eq!(solver.get_value(x), 1.0);
+        solver
+            .add_constraint(x | EQ(Strength::MEDIUM) | 3.0)
+            .unwrap();
+        assert_eq!(solver.get_value(x), 3.0);
+    }
+
+    /// Any other choice would make the dummy nonzero, which breaks its constraint.
+    #[test]
+    fn removing_a_constraint_replaces_a_dummy_first() {
+        let mut dummy = Row::new(0.0);
+        dummy.cells.insert(A, 1.0);
+        let mut slack = Row::new(9.0);
+        slack.cells.insert(A, -1.0);
+        let mut solver = Solver::new();
+        solver.rows = HashMap::from([(DUMMY, Box::new(dummy)), (B, Box::new(slack))]);
+
+        let (leaving, _) = solver.get_marker_leaving_row(A).unwrap();
+
+        assert_eq!(leaving, DUMMY);
+    }
+
+    #[test]
+    fn rounding_errors_do_not_make_a_suggestion_fail() {
+        let mut solver = Solver::new();
+        solver.rows.insert(A, Box::new(Row::new(-1e-12)));
+        solver.infeasible_rows.push(A);
+
+        let result = solver.dual_optimize();
+
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn dual_entering_symbol_breaks_ties_by_id() {
+        let mut row = Row::new(-1.0);
+        row.cells.extend([(C, 1.0), (B, 1.0), (A, 1.0)]);
+
+        assert_eq!(Solver::new().get_dual_entering_symbol(&row), A);
     }
 }
