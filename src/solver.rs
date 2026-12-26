@@ -100,6 +100,10 @@ use crate::{
     RemoveConstraintError, RemoveEditVariableError, SuggestValueError, Term, Variable,
 };
 
+/// The solver couldn't finish a change, usually because of rounding errors.
+///
+/// The solver may be part way through the change, so don't use it again. See [Numbers of very
+/// different sizes](crate#numbers-of-very-different-sizes) for how this happens and how to avoid it.
 #[derive(Debug, Copy, Clone, thiserror::Error)]
 #[error("The solver entered an invalid state. If this occurs please report the issue.")]
 pub enum InternalSolverError {
@@ -176,6 +180,9 @@ struct EditInfo {
 
 /// A constraint solver using the Cassowary algorithm. For proper usage please see the top level
 /// crate documentation.
+///
+/// Results can be wrong if the coefficients differ a lot in size. See [Numbers of very different
+/// sizes](crate#numbers-of-very-different-sizes).
 pub struct Solver {
     constraints: HashMap<Constraint, Tag>,
     var_data: HashMap<Variable, (f64, Symbol, usize)>,
