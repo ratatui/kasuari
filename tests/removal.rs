@@ -27,3 +27,23 @@ fn remove_constraint() {
 
     assert_eq!(value_of(val), 0.0);
 }
+
+/// Rounding drops the product of the two small coefficients, which leaves `y` in the solver after
+/// its only constraint is removed. The next constraint then used to panic.
+#[test]
+fn variable_left_behind_by_rounding_does_not_panic() {
+    let [x, y] = [(); 2].map(|()| Variable::new());
+    let only_use_of_y: Constraint = (x + 1e-6 * y) | EQ(Strength::REQUIRED) | 0.0;
+    let mut solver = Solver::new();
+    solver.add_constraint(only_use_of_y.clone()).unwrap();
+    solver
+        .add_constraint((1e-6 * x) | GE(Strength::REQUIRED) | 0.0)
+        .unwrap();
+
+    solver.remove_constraint(&only_use_of_y).unwrap();
+    solver
+        .add_constraint(x | EQ(Strength::REQUIRED) | 100.0)
+        .unwrap();
+
+    assert!((solver.get_value(x) - 100.0).abs() < 1e-6);
+}

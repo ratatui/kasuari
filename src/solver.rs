@@ -74,6 +74,11 @@
 //! The trade-off is that a solver whose values are already badly rounded, for example from
 //! coefficients that range from 1e-6 to 60,000, can return a wrong answer instead of an error.
 //!
+//! The solver also drops coefficients that are nearly zero. When coefficients differ a lot in size,
+//! that can drop a real one, such as the product of two coefficients of 1e-6. Removing a constraint
+//! may then leave behind a variable that nothing uses any more, so [`Solver::forget_variable`]
+//! clears it from every row.
+//!
 //! [pivot]: https://en.wikipedia.org/wiki/Simplex_algorithm#Pivot_operations
 //! [simplex algorithm]: https://en.wikipedia.org/wiki/Simplex_algorithm
 //! [cycling]: https://en.wikipedia.org/wiki/Simplex_algorithm#Degeneracy:_stalling_and_cycling
@@ -315,12 +320,31 @@ impl Solver {
                     should_remove = *count == 0;
                 }
                 if should_remove {
-                    self.var_for_symbol.remove(&self.var_data[&term.variable].1);
-                    self.var_data.remove(&term.variable);
+                    self.forget_variable(term.variable);
                 }
             }
         }
         Ok(())
+    }
+
+    /// Forget a variable that no constraint uses.
+    ///
+    /// Removing its last constraint should also have removed it from the rows, but rounding errors
+    /// can leave it there. A later pivot would then look up a symbol that no longer has a variable,
+    /// and panic. See [Rounding errors](self#rounding-errors).
+    ///
+    /// This doesn't change the value of any other variable. No row depends on the variable's own
+    /// row, and in every other row it stands for zero.
+    fn forget_variable(&mut self, variable: Variable) {
+        let Some((_, symbol, _)) = self.var_data.remove(&variable) else {
+            return;
+        };
+        self.var_for_symbol.remove(&symbol);
+        self.rows.remove(&symbol);
+        for row in self.rows.values_mut() {
+            row.remove(symbol);
+        }
+        self.objective.remove(symbol);
     }
 
     /// Test whether a constraint has been added to the solver.
@@ -1186,6 +1210,25 @@ mod tests {
         let (leaving, _) = solver.get_marker_leaving_row(A).unwrap();
 
         assert_eq!(leaving, DUMMY);
+    }
+
+    #[test]
+    fn forgetting_a_variable_removes_its_row_and_uses() {
+        let variable = Variable::new();
+        let mut solver = Solver::new();
+        let symbol = solver.get_var_symbol(variable);
+        solver.objective.insert_symbol(symbol, 1.0);
+        let mut row = Row::new(5.0);
+        row.insert_symbol(symbol, 1.0);
+        solver.rows.insert(B, Box::new(row));
+        solver.rows.insert(symbol, Box::new(Row::new(7.0)));
+
+        solver.forget_variable(variable);
+
+        assert!(!solver.rows.contains_key(&symbol));
+        assert!(solver.objective.cells.is_empty());
+        assert!(solver.rows[&B].cells.is_empty());
+        assert_eq!(solver.rows[&B].constant, 5.0);
     }
 
     #[rstest]
