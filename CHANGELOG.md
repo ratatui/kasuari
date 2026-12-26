@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.16](https://github.com/ratatui/kasuari/compare/v0.4.15...v0.4.16) - 2026-12-26
+
+### Other
+
+- cancel superseded pull request checks ([#81](https://github.com/ratatui/kasuari/pull/81))
+
 ## [0.4.15](https://github.com/ratatui/kasuari/compare/v0.4.14...v0.4.15) - 2026-12-26
 
 ### Fixed
