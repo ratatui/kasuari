@@ -232,6 +232,45 @@
 //! not have any inherent knowledge of user interfaces, directions or boxes. Thus for use in a user
 //! interface this crate should ideally be wrapped by a higher level API, which is outside the scope
 //! of this crate.
+//!
+//! # Numbers of very different sizes
+//!
+//! The solver uses floating point, and treats anything closer to zero than 1e-8 as a rounding
+//! error. If the coefficients (the numbers that variables are multiplied by) differ a lot in size,
+//! it can drop a number that matters. It may then return an error, reject a constraint that could
+//! be met, or return values that break a [`REQUIRED`](Strength::REQUIRED) constraint without any
+//! error.
+//!
+//! This can happen in a program with no bugs, because each constraint can look reasonable by
+//! itself. The solver multiplies coefficients together as it combines constraints, so two of 1e-5
+//! become 1e-10. For example, these constraints can all be met, with `x` at 0.1, but the solver
+//! has been seen to set `x` to 0:
+//!
+//! ```text
+//! 0.001 * y <= 100
+//! 0.000001 * x + 60000 * y >= 1
+//! 1000 * x == 100
+//! ```
+//!
+//! Some common ways to get there:
+//!
+//! - A tiny number that stands in for zero, such as a weight of 1e-6 for "takes no space".
+//! - Weights or ratios that come from users, so one item has a weight of 1 and another 60,000.
+//! - Mixed units, such as one variable in pixels and another as a fraction of a large document.
+//!
+//! To avoid it:
+//!
+//! - Keep the largest coefficient within about 100 times the smallest, ignoring signs and zeros. In
+//!   tests with random constraints, none failed within that range. About 1 in 500 failed when
+//!   coefficients differed by up to 10,000 times, and 1 in 50 at a million.
+//! - Measure variables in similar units, and limit weights that come from users.
+//! - Handle zero as its own case, instead of using a tiny number.
+//! - Multiply or divide a whole constraint by a number to bring it closer to the others. If it
+//!   isn't required, this also changes how strongly it counts against other constraints.
+//! - If you can't avoid a wide range, check the values against the constraints that matter.
+//!
+//! After an [`InternalSolverError`], start again with a new [`Solver`], as the old one may be part
+//! way through a change. The same constraints may fail again unless the coefficients change too.
 #![cfg_attr(feature = "document-features", doc = "\n## Features")]
 #![cfg_attr(feature = "document-features", doc = document_features::document_features!())]
 #![no_std]
