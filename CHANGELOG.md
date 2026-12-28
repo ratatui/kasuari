@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.16](https://github.com/ratatui/kasuari/compare/v0.4.15...v0.4.16) - 2026-12-28
+
+### Other
+
+- *(deps)* bump thiserror from 2.0.21 to 2.0.24 in the rust-dependencies group ([#83](https://github.com/ratatui/kasuari/pull/83))
+- cancel superseded pull request checks ([#81](https://github.com/ratatui/kasuari/pull/81))
+
 ## [0.4.15](https://github.com/ratatui/kasuari/compare/v0.4.14...v0.4.15) - 2026-12-26
 
 ### Fixed
